@@ -103,9 +103,23 @@ class Plugin(pwem.Plugin):
             f'cd motioncor3-{v} && '
             f'git checkout {commit} && '
             'mkdir bin && '
-            r'HOST_CXX="${MOTIONCOR_HOST_CXX:-g++-11}" && '
-            r'command -v "$HOST_CXX" >/dev/null 2>&1 || { '
-            r'echo "MotionCor3 needs g++-11, or set MOTIONCOR_HOST_CXX to a CUDA-compatible g++" >&2; exit 1; } && '
+            # The host compiler nvcc builds with: MOTIONCOR_HOST_CXX if given, else the first g++ this nvcc accepts
+            # (each CUDA release only takes compilers up to a version: g++-11 first, as before; then the others,
+            # e.g. g++-13 on Ubuntu 24.04 with CUDA 12)
+            r'HOST_CXX="${MOTIONCOR_HOST_CXX:-}" && '
+            r'if [ -z "$HOST_CXX" ]; then '
+            r'printf "#include <cstdio>\n#include <cstring>\nint main(){return 0;}\n" > mc_ccbin_probe.cu && '
+            r'for cc in g++-11 g++ g++-14 g++-13 g++-12 g++-10 g++-9; do '
+            r'command -v $cc > /dev/null && '
+            f'{dirname(pwem.Config.CUDA_LIB)}/bin/nvcc -std=c++11 -ccbin $cc -O2 -c mc_ccbin_probe.cu -o mc_ccbin_probe.o '
+            r'> /dev/null 2>&1 && HOST_CXX=$cc && break; '
+            r'done; '
+            r'rm -f mc_ccbin_probe.cu mc_ccbin_probe.o; '
+            r'fi && '
+            r'[ -n "$HOST_CXX" ] && command -v "$HOST_CXX" >/dev/null 2>&1 || { '
+            r'echo "MotionCor3 found no g++ this CUDA accepts: set MOTIONCOR_HOST_CXX to a CUDA-compatible g++" >&2; '
+            r'exit 1; } && '
+            r'echo "Host compiler for nvcc: $HOST_CXX" && '
             r"sed -i 's|^CUDAHOME = .*|CUDAHOME =  /usr/local/cuda|' makefile11 && "
             r"sed -i '/^CUFLAG = -Xptxas -dlcm=ca -O2 \\/,/code=sm_70$/c\CUFLAG = -Xptxas -dlcm=ca -O2 -arch=all' makefile11 && "       
             r"sed -i 's|@\$(NVCC) -g -G -m64|@\$(NVCC) -m64|' makefile11 && "
