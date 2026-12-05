@@ -38,7 +38,6 @@ from pyworkflow.protocol import PointerParam, IntParam, BooleanParam, FloatParam
 from pyworkflow.utils import cyanStr, makePath, Message, cleanPath, redStr
 from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
 from tomo.objects import TiltImageM, TiltImage, TiltSeries, SetOfTiltSeries, TiltSeriesM, SetOfTiltSeriesM
-from .protocol_motioncorr_ns import CTF_SUFFIX
 from .. import Plugin
 from .protocol_base import ProtMotionCorrBase
 
