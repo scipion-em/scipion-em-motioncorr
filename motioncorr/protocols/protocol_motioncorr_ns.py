@@ -42,11 +42,11 @@ import pyworkflow.protocol.constants as cons
 import pyworkflow.protocol.params as params
 from pwem.convert.headers import setMRCSamplingRate
 from pyworkflow.gui.plotter import Plotter
-from pwem.objects import SetOfMovies, SetOfMicrographs, SetOfCTF, CTFModel, Movie, Micrograph, MovieAlignment, Image
+from pwem.objects import (SetOfMovies, SetOfMicrographs, SetOfCTF, CTFModel, Movie, Micrograph,
+                          MovieAlignment, Image)
 from pyworkflow.object import Set, CsvList, Float, Pointer
 from pyworkflow.protocol import ProtStreamingBase
 from pyworkflow.utils import cyanStr, Message, redStr, removeBaseExt, getExt, weakImport
-from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
 from .. import Plugin
 from .protocol_base import ProtMotionCorrBase
 from ..convert import parseMovieAlignment2
@@ -66,6 +66,7 @@ class MotionCorrOutputs(Enum):
     micrographsDW = SetOfMicrographs()
     micrographsEven = SetOfMicrographs()
     micrographsOdd = SetOfMicrographs()
+    moviesFailed = SetOfMovies()
     ctfs = SetOfCTF()
 
 
@@ -101,6 +102,9 @@ class ProtMotionCorrNewStreaming(ProtMotionCorrBase, ProtStreamingBase):
                       help='Select a set of previously imported movies.')
         self._defineAlignmentParams(form)
         self._defineCommonParams(form)
+        # ProtStreamingBase keeps the generator step running while
+        # processing steps consume additional executor threads.
+        form.getParam('numberOfThreads').setDefault(2)
 
     @staticmethod
     def _defineAlignmentParams(form):
@@ -147,6 +151,15 @@ class ProtMotionCorrNewStreaming(ProtMotionCorrBase, ProtStreamingBase):
                       help='Generate odd and even sums using odd and even frames '
                            'respectively when this option is enabled.')
 
+        form.addParam('estimateCtf', params.BooleanParam, default=False,
+                      label='Estimate CTF?',
+                      help='MotionCor3 also estimates the CTF of each aligned '
+                           'micrograph, in the same run, with the spherical '
+                           'aberration and amplitude contrast of the input '
+                           'movies. The CTFs are published in the ctfs output. '
+                           'A movie whose CTF cannot be read is left out of '
+                           'every output and aligned again on Continue.')
+
         form.addParam('doSaveMovie', params.BooleanParam, default=False,
                       expertLevel=cons.LEVEL_ADVANCED,
                       label="Save aligned movie?")
@@ -173,9 +186,60 @@ class ProtMotionCorrNewStreaming(ProtMotionCorrBase, ProtStreamingBase):
         self.readingOutput()
         outputsToCheck = self._getOutputsToCheck()
 
+        prepareInputStepId = self._insertFunctionStep(
+            self._convertInputStep,
+            prerequisites=[],
+            needsGPU=False,
+        )
+
         while True:
+            if self.isFailed():
+                return
+
             with self._lock:
-                inIds = set(inMoviesSet.getUniqueValues('id'))
+                # Only the ids above the watermark are asked for; the
+                # full listing is kept for the terminal reconciliation
+                # below, where it is paid once instead of every poll.
+                newIds = self._discoverMovieIdsAfter(
+                    inMoviesSet, getattr(self, '_movieWatermark', 0))
+
+                if newIds:
+                    self._movieWatermark = max(
+                        getattr(self, '_movieWatermark', 0), max(newIds))
+
+                self._pendingMovieIds = getattr(self, '_pendingMovieIds',
+                                                set())
+                self._pendingMovieIds.update(
+                    objId for objId in newIds
+                    if objId not in self.itemIdReadList)
+
+                producerClosed = not inMoviesSet.isStreamOpen()
+
+                if producerClosed:
+                    # A producer can make an id visible below the
+                    # watermark after it moved past: list them once, here,
+                    # so nothing is left behind.
+                    inIds = set(inMoviesSet.getUniqueValues('id'))
+                    self._pendingMovieIds.update(
+                        objId for objId in inIds
+                        if objId not in self.itemIdReadList)
+                else:
+                    inIds = (set(self.itemIdReadList)
+                             | self._pendingMovieIds)
+
+                if producerClosed:
+                    # A row that is listed but never selectable would
+                    # keep the closing step from ever being scheduled,
+                    # leaving the output open and the run going for the
+                    # rest of time. Scheduling here is synchronous, so a
+                    # poll that got anywhere changes what is known -
+                    # pending ids are not work in flight, they are work
+                    # that could not start.
+                    knownIds = set(self.itemIdReadList)
+                    self._recordTerminalProgress(
+                        inMoviesSet, knownIds,
+                        Counter(self.itemIdReadList) == Counter(inIds),
+                        False)
 
             # In the if statement below, Counter is used because in the objId comparison the order doesn’t matter
             # but duplicates do. With a direct comparison, the closing step may not be inserted because of the order:
@@ -188,19 +252,19 @@ class ProtMotionCorrNewStreaming(ProtMotionCorrBase, ProtStreamingBase):
                                          needsGPU=False)
                 break
 
-            nonProcessedIds = inIds - set(self.itemIdReadList)
-            moviesToProcessDict = {objId: movie.clone() for movie in inMoviesSet.iterItems()
-                                   if (objId := movie.getObjId()) in nonProcessedIds}
+            nonProcessedIds = set(self._pendingMovieIds)
+            moviesToProcessDict = {
+                movie.getObjId(): movie
+                for movie in self._loadMoviesByIds(inMoviesSet,
+                                                   sorted(nonProcessedIds))}
             for objId, movie in moviesToProcessDict.items():
                 movieFName = movie.getFileName()
-                cInPId = self._insertFunctionStep(self.convertInputStep,
-                                                  movieFName,
-                                                  prerequisites=[],
-                                                  needsGPU=False)
-                pMovPid = self._insertFunctionStep(self.processMovieStep,
-                                                   movieFName,
-                                                   prerequisites=cInPId,
-                                                   needsGPU=True)
+                pMovPid = self._insertFunctionStep(
+                    self.processMovieStep,
+                    movieFName,
+                    prerequisites=prepareInputStepId,
+                    needsGPU=True,
+                )
                 cOutId = self._insertFunctionStep(self.createOutputStep,
                                                   movieFName,
                                                   movie,
@@ -209,6 +273,10 @@ class ProtMotionCorrNewStreaming(ProtMotionCorrBase, ProtStreamingBase):
                 closeSetStepDeps.append(cOutId)
                 logger.info(cyanStr(f"Steps created for objId = {objId} - {movie.getFileName()}"))
                 self.itemIdReadList.append(objId)
+                self._pendingMovieIds.discard(objId)
+
+            if self.isFailed():
+                return
 
             time.sleep(10)
             if inMoviesSet.isStreamOpen():
@@ -220,32 +288,63 @@ class ProtMotionCorrNewStreaming(ProtMotionCorrBase, ProtStreamingBase):
         self.gain = inputMovies.getGain()
         self.dark = inputMovies.getDark()
         self.sRate = inputMovies.getSamplingRate() * self.binFactor.get()
-        self.isEER = getExt(inputMovies.getFirstItem().getFileName()) == ".eer"
 
-    def convertInputStep(self, movieFName: str):
-        try:
-            # Convert the gain and dark images if they haven't been converted yet or if they weren't provided
-            if self.dark or self.gain and not exists(self._getExtraPath('DONE')):
-                super()._convertInputStep()
-        except Exception as e:
-            self.failedMovies.append(movieFName)
-            logger.error(redStr(f"ERROR: movie convert failed for {movieFName} with the exception {e}"))
-            traceback.print_exc()
+        # This runs once, unconditionally, before the streaming loop
+        # even starts. In live-acquisition streaming the input Set can
+        # still be empty at launch (a normal race with the upstream
+        # import-movies protocol) - getFirstItem() returns None for an
+        # empty Set, and .getFileName() on None would crash the whole
+        # protocol at t=0 instead of simply waiting for the first movie
+        # like the rest of this generator already does.
+        firstItem = inputMovies.getFirstItem()
+        while firstItem is None and inputMovies.isStreamOpen():
+            time.sleep(10)
+            with self._lock:
+                inputMovies.loadAllProperties()
+            firstItem = inputMovies.getFirstItem()
 
+        if firstItem is None:
+            raise RuntimeError(
+                "No movies available and the input stream is already "
+                "closed; nothing to process."
+            )
+
+        self.isEER = getExt(firstItem.getFileName()) == ".eer"
+
+        if ProtMotionCorrNewStreaming._estimatesCtf(self) and None in self._getCtfAcquisitionValues():
+            raise RuntimeError(
+                "Input movies have no spherical aberration or amplitude "
+                "contrast, needed to estimate the CTF."
+            )
+
+        if (self.doApplyDoseFilter.get()
+                and not self._hasValidDose()):
+            raise RuntimeError(
+                "Input movies do not contain usable dose information "
+                "for dose weighting."
+            )
     def processMovieStep(self, movieFName: str):
         if movieFName in self.failedMovies:
             return
 
         logger.info(cyanStr(f"Processing movie: {movieFName}"))
-        outputMicFn = self._getResultMicFn(movieFName)
-        argsDict = self._getMcArgs()
-        argsDict['-OutMrc'] = f'{outputMicFn}'
-        argsDict['-LogDir'] = f'{self._getExtraPath()}'
-        args = self._getInputFormat(movieFName, absPath=True)
-        args += ' '.join(['%s %s' % (k, v) for k, v in argsDict.items()])
-        args += ' ' + self.extraParams2.get()
 
         try:
+            # createOutputStep/the streaming generator has no exception
+            # boundary of its own around this step, so building the
+            # arguments (which can raise, e.g. _getInputFormat for an
+            # unsupported extension) must be inside the try like the
+            # runJob failure already is - otherwise a single movie
+            # crashes the whole protocol instead of being routed to
+            # failedMovies like every other failure in this function.
+            outputMicFn = self._getResultMicFn(movieFName)
+            argsDict = self._getMcArgs()
+            argsDict['-OutMrc'] = f'{outputMicFn}'
+            argsDict['-LogDir'] = f'{self._getExtraPath()}'
+            args = self._getInputFormat(movieFName, absPath=True)
+            args += ' '.join(['%s %s' % (k, v) for k, v in argsDict.items()])
+            args += ' ' + self.extraParams2.get()
+
             self.runJob(Plugin.getProgram(), args, env=Plugin.getEnviron())
         except Exception as e:
             self.failedMovies.append(movieFName)
@@ -261,68 +360,202 @@ class ProtMotionCorrNewStreaming(ProtMotionCorrBase, ProtStreamingBase):
                                 f"with the exception {e}"))
             traceback.print_exc()
 
-    @retry_on_sqlite_lock(log=logger)
     def createOutputStep(self, movieFName: str, inMovie: Movie):
         if movieFName in self.failedMovies:
             return
-        try:
-            if self.doSaveMovie.get():
-                outMovieFn = self._getResultMicFn(movieFName, suffix=STK_SUFFIX)
+
+        # A movie is published to every output or to none: one whose
+        # files are not all there would otherwise reach the movies, and
+        # maybe some micrographs, and miss the rest.
+        missingFiles = self._missingResultFiles(movieFName)
+
+        if missingFiles:
+            self.failedMovies.append(movieFName)
+            logger.error(redStr(f"ERROR: Motioncor gave no {missingFiles} for "
+                                f"{movieFName}; it is left out of every output."))
+            return
+
+        ctfModel = None
+        if ProtMotionCorrNewStreaming._estimatesCtf(self):
+            try:
+                # Read before anything is published, so a movie whose CTF
+                # cannot be read reaches no output
+                ctfModel = self._readCtfModel(CTFModel(),
+                                              self._getResultCtfFn(movieFName),
+                                              self._getResultPsdFn(movieFName))
+            except Exception as e:
+                self.failedMovies.append(movieFName)
+                logger.error(redStr(f"ERROR: Reading the CTF of {movieFName} failed "
+                                    f"with the exception {e}; it is left out of every output."))
+                return
+
+        if self.doSaveMovie.get():
+            outMovieFn = self._getResultMicFn(movieFName, suffix=STK_SUFFIX)
+            try:
+                # Only the data-building call is isolated here.
+                # Persistence failures below (append/update/write/_store)
+                # must keep propagating instead of being converted into
+                # per-movie processing failures.
                 setMRCSamplingRate(outMovieFn, self.sRate)
-            else:
-                outMovieFn = movieFName
-            with self._lock:
+            except Exception as e:
+                self.failedMovies.append(movieFName)
+                logger.error(redStr(f"ERROR: Patching the movie stack header failed for "
+                                    f"{movieFName} with the exception {e}"))
+                traceback.print_exc()
+                return
+        else:
+            outMovieFn = movieFName
+
+        with self._lock:
                 # SET OF MOVIES ----------------------------------------------------------------
                 outputMovies = self._getOutputMovies()
-                outMovie = Movie()
-                outMovie.copyInfo(inMovie)
-                outMovie.setFileName(outMovieFn)
-                outMovie.setMicName(basename(outMovieFn))
-                # Movie alignment
-                n = outMovie.getNumberOfFrames()
-                alignment = self.getMovieAlignment(movieFName, n)
-                outMovie.setAlignment(alignment)
-                # Data persistence
-                outputMovies.append(outMovie)
-                outputMovies.update(outMovie)
-                outputMovies.write()
-                self._store(outputMovies)
+                if (len(outputMovies) == 0 or
+                        inMovie.getObjId() not in outputMovies):
+                    outMovie = Movie()
+                    outMovie.copyInfo(inMovie)
+                    outMovie.copyObjId(inMovie)
+                    outMovie.setFileName(outMovieFn)
+                    outMovie.setMicName(basename(outMovieFn))
+                    # Movie alignment
+                    n = outMovie.getNumberOfFrames()
+                    try:
+                        # Same isolation rationale as setMRCSamplingRate
+                        # above - a movie whose alignment log fails to
+                        # parse must not crash the whole protocol, but
+                        # the persistence calls right after this must
+                        # stay unprotected.
+                        alignment = self.getMovieAlignment(movieFName, n)
+                    except Exception as e:
+                        self.failedMovies.append(movieFName)
+                        logger.error(redStr(f"ERROR: Parsing the alignment for {movieFName} "
+                                            f"failed with the exception {e}"))
+                        traceback.print_exc()
+                        return
+                    outMovie.setAlignment(alignment)
+                    # Data persistence
+                    firstOutputMovie = outputMovies.getSize() == 0
+                    outputMovies.append(outMovie)
+                    if firstOutputMovie:
+                        outputMovies.setDim(outMovie.getDim())
+                        self._updateOutputMoviesOptics(outputMovies)
+                    outputMovies.update(outMovie)
+                    outputMovies.write()
+                    self._store(outputMovies)
 
                 # SET OF MICROGRAPHS ----------------------------------------------------------
-                if self.doApplyDoseFilter.get():
-                    suffix = DW_SUFFIX
-                    outputName = self._possibleOutputs.micrographsDW.name
-                else:
-                    suffix = ''
-                    outputName = self._possibleOutputs.micrographs.name
-                self._registerMics(movieFName, inMovie, outputName, suffix=suffix)
-                if self.splitEvenOdd.get():
-                    # Even
-                    outputName = self._possibleOutputs.micrographsEven.name
-                    self._registerMics(movieFName, inMovie, outputName, suffix=EVEN_SUFFIX)
-                    # Odd
-                    outputName = self._possibleOutputs.micrographsOdd.name
-                    self._registerMics(movieFName, inMovie, outputName, suffix=ODD_SUFFIX)
+                try:
+                    # Match _getMcArgs: MotionCor2 was only asked to
+                    # dose-weight (and therefore only writes a _DW
+                    # output) when a usable dose was actually
+                    # available - requesting the DW output here
+                    # whenever doApplyDoseFilter is merely checked on
+                    # the form would look for a file that was never
+                    # produced.
+                    if ProtMotionCorrBase._useDoseWeightedOutput(self):
+                        suffix = DW_SUFFIX
+                        outputName = self._possibleOutputs.micrographsDW.name
+                    else:
+                        suffix = ''
+                        outputName = self._possibleOutputs.micrographs.name
+                    if not self._registerMics(movieFName, inMovie, outputName, suffix=suffix):
+                        return
+                    if self.splitEvenOdd.get():
+                        # Even
+                        outputName = self._possibleOutputs.micrographsEven.name
+                        if not self._registerMics(movieFName, inMovie, outputName, suffix=EVEN_SUFFIX):
+                            return
+                        # Odd
+                        outputName = self._possibleOutputs.micrographsOdd.name
+                        if not self._registerMics(movieFName, inMovie, outputName, suffix=ODD_SUFFIX):
+                            return
 
-                # Close explicitly the outputs (for streaming)
-                self.closeOutputsForStreaming()
+                    # CTF --------------------------------------------------------------------
+                    if ctfModel is not None:
+                        self._registerCtf(inMovie, ctfModel)
 
-        except Exception as e:
-            logger.error(
-                redStr(f'Movie = {movieFName} -> Unable to register the output with exception {e}. Skipping... '))
-            logger.error(traceback.format_exc())
+                    # Close explicitly the outputs (for streaming)
+                    self.closeOutputsForStreaming()
+
+                except Exception as e:
+                    logger.error(
+                        redStr(f'Movie = {movieFName} -> Unable to register the output with exception {e}.'))
+                    logger.error(traceback.format_exc())
+                    raise
+
+    def _missingResultFiles(self, movieFName: str) -> List[str]:
+        """The files this movie's outputs are built from that do not exist."""
+        if ProtMotionCorrBase._useDoseWeightedOutput(self):
+            suffixes = [DW_SUFFIX]
+        else:
+            suffixes = ['']
+        if self.splitEvenOdd.get():
+            suffixes += [EVEN_SUFFIX, ODD_SUFFIX]
+        if self.doSaveMovie.get():
+            suffixes.append(STK_SUFFIX)
+
+        fileNames = [self._getResultMicFn(movieFName, suffix=suffix)
+                     for suffix in suffixes]
+        if ProtMotionCorrNewStreaming._estimatesCtf(self):
+            fileNames.append(self._getResultCtfFn(movieFName))
+
+        return [fileName for fileName in fileNames if not exists(fileName)]
 
     def closeOutputSetStep(self, attrib: Union[List[str], str]):
-        self._closeOutputSet()
         attribList = [attrib] if type(attrib) is str else attrib
         failedOutputList = []
         for attr in attribList:
-            outTsSet = getattr(self, attr, None)
-            if not outTsSet or (outTsSet and len(outTsSet) == 0):
+            outputSet = getattr(self, attr, None)
+            if outputSet is not None:
+                loadAllProperties = getattr(outputSet, 'loadAllProperties', None)
+                if callable(loadAllProperties):
+                    loadAllProperties()
+            if outputSet is None or len(outputSet) == 0:
                 failedOutputList.append(attr)
+
+        staleFailed = getattr(self, self._possibleOutputs.moviesFailed.name, None)
+
+        if not self.failedMovies and staleFailed is not None:
+            # Every movie that failed before was aligned on this Continue.
+            self.deleteOutput(staleFailed)
+
+        if self.failedMovies:
+            if len(failedOutputList) == len(attribList):
+                raise RuntimeError(
+                    f"Motioncor failed for all {len(self.failedMovies)} movie(s). "
+                    "No useful output was generated."
+                )
+
+            self._createFailedMoviesOutput()
+            self.warning(
+                f"Motioncor failed for {len(self.failedMovies)} movie(s). "
+                f"They are available in '{self._possibleOutputs.moviesFailed.name}'."
+            )
+
         if failedOutputList:
-            raise Exception(f'No output/s {failedOutputList} were generated. Please check the '
-                            f'Output Log > run.stdout and run.stderr')
+            raise RuntimeError(
+                f"No output/s {failedOutputList} were generated. "
+                "Please check the Output Log > run.stdout and run.stderr"
+            )
+
+        self._closeOutputSet()
+
+    def _createFailedMoviesOutput(self):
+        """Publish locally failed movies as a regular Scipion output Set."""
+        inputMovies = self.getInputMovies()
+        failedNames = set(self.failedMovies)
+        outputName = self._possibleOutputs.moviesFailed.name
+
+        failedMovies = self._createSetOfMovies(suffix='failed')
+        failedMovies.copyInfo(inputMovies)
+
+        for movie in inputMovies.iterItems():
+            if movie.getFileName() in failedNames:
+                failedMovies.append(movie.clone())
+
+        failedMovies.setStreamState(Set.STREAM_CLOSED)
+        failedMovies.write()
+        self._defineOutputs(**{outputName: failedMovies})
+        self._defineSourceRelation(self.getInputMovies(asPointer=True), failedMovies)
 
     # --------------------------- INFO functions ------------------------------
     def _summary(self):
@@ -334,36 +567,70 @@ class ProtMotionCorrNewStreaming(ProtMotionCorrBase, ProtStreamingBase):
                            % self.getInputMovies().getSize())
             if self.splitEvenOdd.get() and self.doApplyDoseFilter.get():
                 summary.append('Even/odd outputs are dose-weighted!')
+            ctfs = getattr(self, self._possibleOutputs.ctfs.name, None)
+            if ctfs is not None:
+                summary.append('Estimated the CTF of %d micrographs.' % ctfs.getSize())
         else:
             summary.append('Output is not ready')
 
         return summary
 
     def _validate(self):
-        return ProtMotionCorrBase._validate(self)
+        errors = ProtMotionCorrBase._validate(self)
+        self._validateThreads(errors)
+        return errors
 
     # --------------------------- UTILS functions -----------------------------
     def readingOutput(self) -> None:
+        inputMovies = self.getInputMovies()
+        loadAllProperties = getattr(
+            inputMovies,
+            'loadAllProperties',
+            None,
+        )
+        if callable(loadAllProperties):
+            loadAllProperties()
+
         movies = getattr(self, self._possibleOutputs.movies.name, None)
         outputList = []
         mics = getattr(self, self._possibleOutputs.micrographs.name, None)
         micsDW = getattr(self, self._possibleOutputs.micrographsDW.name, None)
         micsEven = getattr(self, self._possibleOutputs.micrographsEven.name, None)
         micsOdd = getattr(self, self._possibleOutputs.micrographsOdd.name, None)
-        ctfs = getattr(self, self._possibleOutputs.ctfs.name, None)
-
         if self.splitEvenOdd.get():
             outputList.append(micsEven)
             outputList.append(micsOdd)
-        if self.doApplyDoseFilter.get():
+        if ProtMotionCorrBase._useDoseWeightedOutput(self):
             outputList.append(micsDW)
         else:
             outputList.append(mics)
-        outputList.append(ctfs)
+        if ProtMotionCorrNewStreaming._estimatesCtf(self):
+            outputList.append(getattr(self, self._possibleOutputs.ctfs.name, None))
 
-        if movies and None not in outputList:
+        if movies is not None and None not in outputList:
+            for outputSet in [movies] + outputList:
+                loadAllProperties = getattr(
+                    outputSet,
+                    'loadAllProperties',
+                    None,
+                )
+                if callable(loadAllProperties):
+                    loadAllProperties()
+
+            completedIds = set(item.getObjId() for item in movies)
+            for outputSet in outputList:
+                completedIds.intersection_update(
+                    item.getObjId() for item in outputSet
+                )
+
+            completedIds.intersection_update(
+                inputMovies.getUniqueValues('id')
+            )
+
             for item in movies:
-                self.itemIdReadList.append(item.getObjId())
+                if item.getObjId() in completedIds:
+                    self.itemIdReadList.append(item.getObjId())
+
             self.info(cyanStr(f'Ids processed: {self.itemIdReadList}'))
         else:
             self.info(cyanStr('No movies have been processed yet'))
@@ -375,17 +642,51 @@ class ProtMotionCorrNewStreaming(ProtMotionCorrBase, ProtStreamingBase):
         bName = removeBaseExt(movieFName).replace('.mrc', '')
         return self._getExtraPath(f'{bName}_aligned_mic{suffix}.mrc')
 
-    def _getResultCtfFn(self, movieFName: str, suffix: str = '') -> str:
-        bName = removeBaseExt(movieFName).replace('.mrc', '')
-        return self._getExtraPath(f'{bName}_aligned_mic{CTF_SUFFIX}.txt')
-    
-    def _getResultPsdFn(self, movieFName: str, suffix: str = '') -> str:
-            bName = removeBaseExt(movieFName).replace('.mrc', '')
-            return self._getExtraPath(f'{bName}_aligned_mic{CTF_SUFFIX}.mrc')
+    def _estimatesCtf(self) -> bool:
+        estimateCtf = getattr(self, 'estimateCtf', None)
+        return bool(estimateCtf.get()) if estimateCtf is not None else False
+
+    def _getResultCtfFn(self, movieFName: str) -> str:
+        """The CTF values MotionCor3 writes next to the micrograph."""
+        return self._getResultMicFn(movieFName, suffix=CTF_SUFFIX)[:-len('.mrc')] + '.txt'
+
+    def _getResultPsdFn(self, movieFName: str) -> str:
+        """The power spectrum MotionCor3 writes with the CTF."""
+        return self._getResultMicFn(movieFName, suffix=CTF_SUFFIX)
+
+    @staticmethod
+    def _readCtfModel(ctfModel: CTFModel, ctfFn: str, psdFn: Optional[str] = None) -> CTFModel:
+        """Fill the CTF model from the CTF file MotionCor3 writes; raise when it cannot be read.
+
+        Its values are [defocusU, defocusV, defocusAngle, phaseShift (radians), fit, resolution],
+        with the micrograph number before them in MotionCor3's own files.
+        """
+        values = np.atleast_1d(np.loadtxt(ctfFn, dtype=float, comments='#')).ravel()
+        # The micrograph number is small; defocus values are thousands of Angstroms
+        hasIndex = (values.size >= 7 and values[0] < 1000
+                    and values[1] > 1000 and values[2] > 1000)
+        first = 1 if hasIndex else 0
+        if values.size < first + 6:
+            raise ValueError(f"Not enough CTF values in {ctfFn}: {values}")
+
+        defocusU, defocusV, defocusAngle, phaseShiftRad, fit, resolution = (
+            float(value) for value in values[first:first + 6])
+        if np.isnan(values).any() or defocusU <= 0 or defocusV <= 0:
+            raise ValueError(f"No usable CTF in {ctfFn}: {values}")
+
+        ctfModel.setStandardDefocus(defocusU, defocusV, defocusAngle)
+        ctfModel.setFitQuality(fit)
+        ctfModel.setResolution(resolution)
+        phaseShift = float(np.rad2deg(phaseShiftRad))
+        if phaseShift != 0.0:
+            ctfModel.setPhaseShift(phaseShift)
+        if psdFn and exists(psdFn):
+            ctfModel.setPsdFile(psdFn)
+        return ctfModel
 
     def setMicPlotInfo(self, mic: Micrograph, movieFName: str) -> None:
         mic.plotGlobal = Image(location=self._getPlotGlobal(movieFName))
-        if self.doApplyDoseFilter.get():
+        if ProtMotionCorrBase._useDoseWeightedOutput(self):
             total, early, late = self.calcFrameMotion(movieFName)
             mic._rlnAccumMotionTotal = Float(total)
             mic._rlnAccumMotionEarly = Float(early)
@@ -428,65 +729,176 @@ class ProtMotionCorrNewStreaming(ProtMotionCorrBase, ProtStreamingBase):
     def _registerMics(self,
                       movieFName: str,
                       inMovie: Movie, outputName: str,
-                      suffix: str = '') -> None:
+                      suffix: str = '') -> bool:
         outMicSet = self._getOutputMics(outputName, suffix=suffix)
-        outCtfSet = self._getOutputCTFs(self._possibleOutputs.ctfs.name)
+        if (len(outMicSet) > 0 and
+                inMovie.getObjId() in outMicSet):
+            return True
 
         outMic = Micrograph()
         outMic.copyInfo(inMovie)
+        outMic.copyObjId(inMovie)
         micFn = self._getResultMicFn(movieFName, suffix=suffix)
-        setMRCSamplingRate(micFn, self.sRate)
-        outMic.setFileName(micFn)
-        outMic.setSamplingRate(self.sRate)
-        self.setMicPlotInfo(outMic, movieFName)
+        try:
+            # Isolate data-building (reading the mic's own header,
+            # parsing its alignment log for frame-motion stats) from
+            # the persistence calls below. The external tool can
+            # finish successfully without producing every expected
+            # output file for a given movie (e.g. too few frames for
+            # dose weighting) - a missing/unreadable file here must
+            # not crash the whole protocol, but persistence stays
+            # unprotected like everywhere else in this class.
+            setMRCSamplingRate(micFn, self.sRate)
+            outMic.setFileName(micFn)
+            outMic.setSamplingRate(self.sRate)
+            self.setMicPlotInfo(outMic, movieFName)
+        except Exception as e:
+            self.failedMovies.append(movieFName)
+            logger.error(redStr(f"ERROR: Registering micrograph output failed for "
+                                f"{movieFName} with the exception {e}"))
+            traceback.print_exc()
+            return False
+
         if suffix in [DW_SUFFIX, '']:
             self.setMicsEvenOdd(movieFName, outMic)
-
-        outCtf = CTFModel()
-        ctfFn = self._getResultCtfFn(movieFName)
-        psdFn = self._getResultPsdFn(movieFName)
-        outCtf = self._readCtfModel(outCtf, ctfFn, psdFn)
-
-        # Data persistence (mics)
+        # Data persistence
         outMicSet.append(outMic)
         outMicSet.update(outMic)
         outMicSet.write()
-        # Data persistence (ctf)
-        outCtfSet.append(outCtf)
-        outCtfSet.update(outCtf)
-        outCtfSet.write()
-
         self._store(outMicSet)
+        return True
+
+    def _registerCtf(self, inMovie: Movie, ctfModel: CTFModel) -> None:
+        """Publish the CTF of this movie's micrograph (once), with the micrograph's id."""
+        outCtfSet = self._getOutputCtfs()
+        if len(outCtfSet) > 0 and inMovie.getObjId() in outCtfSet:
+            return
+        outputMics = getattr(self, self._getMicsOutputName())
+        ctfModel.copyObjId(inMovie)
+        ctfModel.setMicrograph(outputMics[inMovie.getObjId()])
+        # Data persistence
+        outCtfSet.append(ctfModel)
+        outCtfSet.update(ctfModel)
+        outCtfSet.write()
         self._store(outCtfSet)
+
+    def _getMicsOutputName(self) -> str:
+        if ProtMotionCorrBase._useDoseWeightedOutput(self):
+            return self._possibleOutputs.micrographsDW.name
+        return self._possibleOutputs.micrographs.name
+
+    def _getOutputCtfs(self) -> SetOfCTF:
+        attrName = self._possibleOutputs.ctfs.name
+        outputCtfs = getattr(self, attrName, None)
+        if outputCtfs is not None:
+            loadAllProperties = getattr(outputCtfs, 'loadAllProperties', None)
+            if callable(loadAllProperties):
+                loadAllProperties()
+            outputCtfs.enableAppend()
+            return outputCtfs
+
+        outputMics = getattr(self, self._getMicsOutputName())
+        outputCtfs = SetOfCTF.create(self._getPath(), template='ctfs')
+        outputCtfs.setMicrographs(outputMics)
+        outputCtfs.setStreamState(Set.STREAM_OPEN)
+        outputCtfs.write()  # Persist set properties before exposing the streaming output.
+
+        self._defineOutputs(**{attrName: outputCtfs})
+
+        createdSet = outputCtfs
+        outputCtfs = getattr(self, attrName, outputCtfs)
+        loadAllProperties = getattr(outputCtfs, 'loadAllProperties', None)
+        if outputCtfs is not createdSet and callable(loadAllProperties):
+            loadAllProperties()
+        enableAppend = getattr(outputCtfs, 'enableAppend', None)
+        if callable(enableAppend):
+            enableAppend()
+
+        self._defineCtfRelation(outputMics, outputCtfs)
+        return outputCtfs
 
     def _getOutputMovies(self) -> SetOfMovies:
         attrName = self._possibleOutputs.movies.name
         outputMovies = getattr(self, attrName, None)
-        if outputMovies:
+        if outputMovies is not None:
+            loadAllProperties = getattr(
+                outputMovies,
+                'loadAllProperties',
+                None,
+            )
+            if callable(loadAllProperties):
+                loadAllProperties()
+
             outputMovies.enableAppend()
         else:
             inputMoviesPointer = self.getInputMovies(asPointer=True)
             outputMovies = SetOfMovies.create(self._getPath(), template='movies')
             outputMovies.copyInfo(self.getInputMovies())
             outputMovies.setSamplingRate(self.sRate)
-            with weakImport("relion"):
-                from relion.convert import OpticsGroups
-                og = OpticsGroups.fromImages(outputMovies)
-                gain = self.getInputMovies().getGain()
-                ogDict = {'rlnMicrographStartFrame': self.alignFrame0.get()}
-                if self.isEER:
-                    ogDict.update({'rlnEERGrouping': self.eerGroup.get(),
-                                   'rlnEERUpsampling': self.eerSampling.get() + 1})
-                if gain:
-                    ogDict['rlnMicrographGainName'] = gain
-                og.updateAll(**ogDict)
-                og.toImages(outputMovies)
             outputMovies.setStreamState(Set.STREAM_OPEN)
-            outputMovies.write()  # Write set properties, otherwise it may expose the set (sqlite) without properties.
+            outputMovies.write()  # Persist set properties before exposing the streaming output.
 
             self._defineOutputs(**{attrName: outputMovies})
+
+            createdSet = outputMovies
+            outputMovies = getattr(
+                self,
+                attrName,
+                outputMovies,
+            )
+            # Only a different object needs to reload what was just written: the
+            # created Set already holds it, and while empty it has stored no properties
+            loadAllProperties = getattr(
+                outputMovies,
+                'loadAllProperties',
+                None,
+            )
+            if outputMovies is not createdSet and callable(loadAllProperties):
+                loadAllProperties()
+
+            enableAppend = getattr(
+                outputMovies,
+                'enableAppend',
+                None,
+            )
+            if callable(enableAppend):
+                enableAppend()
+
             self._defineSourceRelation(inputMoviesPointer, outputMovies)
         return outputMovies
+
+    def _updateOutputMoviesOptics(
+            self,
+            outputMovies: SetOfMovies,
+    ) -> None:
+        """Initialize Relion optics after the first output movie exists.
+
+        The classic MotionCorr protocol builds optics only after the first
+        output movie has populated the Set. Doing it while the streaming Set
+        is still empty can leave required optics values as None.
+        """
+        with weakImport("relion"):
+            from relion.convert import OpticsGroups
+
+            og = OpticsGroups.fromImages(outputMovies)
+            gain = self.getInputMovies().getGain()
+            ogDict = {
+                'rlnMicrographStartFrame': self.alignFrame0.get()
+            }
+
+            if self.isEER:
+                ogDict.update({
+                    'rlnEERGrouping': self.eerGroup.get(),
+                    'rlnEERUpsampling': self.eerSampling.get() + 1,
+                })
+
+            if gain:
+                ogDict['rlnMicrographGainName'] = gain
+
+            og.updateAll(**ogDict)
+
+            og.toImages(outputMovies)
+
 
     def getMovieAlignment(self, inMovieFName: str, nFrames: int) -> MovieAlignment:
         first, last = self._getFrameRange(nFrames, 'align')
@@ -509,7 +921,15 @@ class ProtMotionCorrNewStreaming(ProtMotionCorrBase, ProtStreamingBase):
 
     def _getOutputMics(self, outputName: str, suffix: str = '') -> SetOfMicrographs:
         outputMics = getattr(self, outputName, None)
-        if outputMics:
+        if outputMics is not None:
+            loadAllProperties = getattr(
+                outputMics,
+                'loadAllProperties',
+                None,
+            )
+            if callable(loadAllProperties):
+                loadAllProperties()
+
             outputMics.enableAppend()
         else:
             inputMoviesPointer = self.getInputMovies(asPointer=True)
@@ -517,45 +937,57 @@ class ProtMotionCorrNewStreaming(ProtMotionCorrBase, ProtStreamingBase):
             outputMics.copyInfo(self.getInputMovies())
             outputMics.setSamplingRate(self.sRate)
             outputMics.setStreamState(Set.STREAM_OPEN)
-            outputMics.write()  # Write set properties, otherwise it may expose the set (sqlite) without properties.
+            outputMics.write()  # Persist set properties before exposing the streaming output.
 
             self._defineOutputs(**{outputName: outputMics})
+
+            createdSet = outputMics
+            outputMics = getattr(
+                self,
+                outputName,
+                outputMics,
+            )
+            # Only a different object needs to reload what was just written: the
+            # created Set already holds it, and while empty it has stored no properties
+            loadAllProperties = getattr(
+                outputMics,
+                'loadAllProperties',
+                None,
+            )
+            if outputMics is not createdSet and callable(loadAllProperties):
+                loadAllProperties()
+
+            enableAppend = getattr(
+                outputMics,
+                'enableAppend',
+                None,
+            )
+            if callable(enableAppend):
+                enableAppend()
+
             self._defineSourceRelation(inputMoviesPointer, outputMics)
         return outputMics
-
-    def _getOutputCTFs(self, outputName: str) -> SetOfCTF:
-        outputCtfs = getattr(self, outputName, None)
-        if outputCtfs:
-            outputCtfs.enableAppend()
-        else:
-            inputMoviesPointer = self.getInputMovies(asPointer=True)
-            outputCtfs = SetOfCTF.create(self._getPath(), template='ctfs')
-            outputCtfs.copyInfo(self.getInputMovies())
-            outputCtfs.setStreamState(Set.STREAM_OPEN)
-            outputCtfs.write()  # Write set properties, otherwise it may expose the set (sqlite) without properties.
-
-            self._defineOutputs(**{outputName: outputCtfs})
-            self._defineSourceRelation(inputMoviesPointer, outputCtfs)
-        return outputCtfs
 
     def _getOutputsToCheck(self) -> List[str]:
         outputsToCheck = [
             self._possibleOutputs.movies.name,
         ]
-        if self.doApplyDoseFilter.get():
+        if ProtMotionCorrBase._useDoseWeightedOutput(self):
             outputsToCheck.append(self._possibleOutputs.micrographsDW.name)
         else:
             outputsToCheck.append(self._possibleOutputs.micrographs.name)
         if self.splitEvenOdd.get():
             outputsToCheck.append(self._possibleOutputs.micrographsEven.name)
             outputsToCheck.append(self._possibleOutputs.micrographsOdd.name)
+        if ProtMotionCorrNewStreaming._estimatesCtf(self):
+            outputsToCheck.append(self._possibleOutputs.ctfs.name)
         return outputsToCheck
 
     def closeOutputsForStreaming(self):
         # Close explicitly the outputs (for streaming)
         for outputName in self._possibleOutputs:
             output = getattr(self, outputName.name, None)
-            if output:
+            if output is not None:
                 output.close()
 
     def _getFrameRange(self, n: int, prefix: str) -> Tuple[int, int]:
@@ -590,7 +1022,14 @@ class ProtMotionCorrNewStreaming(ProtMotionCorrBase, ProtStreamingBase):
         # when using EER, the hardware frames are grouped
         if self.isEER:
             dose *= self.eerGroup.get()
-        cutoff = (4 - preExp) // dose  # early is <= 4e/A^2
+        # dose can legitimately be 0.0 when the acquisition's dose per
+        # frame is missing (_getCorrectedDose degrades to 0.0 instead
+        # of crashing, and this is now a non-blocking _warnings()
+        # notice rather than a hard _validate() error) - without a
+        # known dose there is no way to tell when 4 e/A^2 was reached,
+        # so treat every frame as "early" instead of raising
+        # ZeroDivisionError.
+        cutoff = (4 - preExp) // dose if dose else nframes  # early is <= 4e/A^2
         total, early, late = 0., 0., 0.
         x, y, xOld, yOld = 0., 0., 0., 0.
         try:
@@ -608,71 +1047,6 @@ class ProtMotionCorrNewStreaming(ProtMotionCorrBase, ProtStreamingBase):
         except IndexError:
             logger.error(redStr(f"Expected {nframes} frames, found less. "
                                 f"Check movie {movieFName}"))
-
-    def _readCtfModel(self, ctfModel: CTFModel, ctfFn: str, psdFn: Optional[str] = None) -> CTFModel:
-        """Read MotionCor CTF txt and populate a Scipion CTFModel.
-
-        Expected numeric fields (typical MotionCor output):
-          [defocusU, defocusV, defocusAngle, phaseShiftRad, fit, resolution]
-        Some variants may prepend an index:
-          [idx, defocusU, defocusV, defocusAngle, phaseShiftRad, fit, resolution]
-        """
-
-        def _setWrongDefocus(model: CTFModel):
-            """Set invalid CTF values to mimic cistem import fallback."""
-            model.setDefocusU(-999)
-            model.setDefocusV(-1)
-            model.setDefocusAngle(-999)
-            model.setFitQuality(-999)
-            model.setResolution(-999)
-
-        try:
-            values = np.loadtxt(ctfFn, dtype=float, comments='#')
-            values = np.atleast_1d(values).ravel()
-
-            # Support both 6-column MotionCor output and 7-column variants
-            # that include a leading item index.
-            has_index = (
-                values.size >= 7 and
-                values[0] < 1000 and
-                values[1] > 1000 and
-                values[2] > 1000
-            )
-            i0 = 1 if has_index else 0
-
-            if values.size < i0 + 6:
-                raise ValueError(f"Not enough CTF columns in {ctfFn}: {values}")
-
-            defocusU = float(values[i0 + 0])
-            defocusV = float(values[i0 + 1])
-            defocusAngle = float(values[i0 + 2])
-            phaseShiftRad = float(values[i0 + 3])
-            ctfFit = float(values[i0 + 4])
-            ctfResolution = float(values[i0 + 5])
-
-            invalid = np.isnan(values).any() or defocusU < 0 or defocusV < 0
-
-            if invalid:
-                logger.warning(f"Invalid CTF values in {ctfFn}: {values}")
-                _setWrongDefocus(ctfModel)
-            else:
-                ctfModel.setStandardDefocus(defocusU, defocusV, defocusAngle)
-                ctfModel.setFitQuality(ctfFit)
-                ctfModel.setResolution(ctfResolution)
-
-                # Keep cistem behavior: avoid creating phaseShift if value is zero.
-                phaseShiftDeg = float(np.rad2deg(phaseShiftRad))
-                if phaseShiftDeg != 0.0:
-                    ctfModel.setPhaseShift(phaseShiftDeg)
-
-        except Exception as e:
-            logger.warning(f"Could not parse CTF file {ctfFn}: {e}")
-            _setWrongDefocus(ctfModel)
-
-        if psdFn and exists(psdFn):
-            ctfModel.setPsdFile(psdFn)
-
-        return ctfModel
 
     @staticmethod
     def createGlobalAlignmentPlot(meanX: List[float],

@@ -28,14 +28,14 @@
 # *
 # **************************************************************************
 import os.path
-import tempfile
+from unittest.mock import patch
 
 from pwem.protocols import ProtImportMovies
-from pwem.objects import CTFModel
 from pyworkflow.tests import BaseTest, DataSet, setupTestProject
 from pyworkflow.utils import magentaStr
 
 from ..protocols import ProtMotionCorrTasks, ProtMotionCorrNewStreaming
+from ..protocols.protocol_base import ProtMotionCorrBase
 
 
 class TestMotioncorNSAlignMovies(BaseTest):
@@ -165,6 +165,28 @@ class TestMotioncorNSAlignMovies(BaseTest):
         self._checkAlignment(getattr(prot, prot._possibleOutputs.movies.name)[1],
                              (1, 16), [0, 0, 0, 0])
 
+    def test_mrcs_ctf(self):
+        print(magentaStr("\n==> Testing motioncor - mrcs movies, estimating the CTF:"))
+        prot = self.newProtocol(ProtMotionCorrNewStreaming,
+                                objLabel='mrcs - motioncor + CTF',
+                                patchX=0, patchY=0, estimateCtf=True)
+        inputMovies = getattr(self.protImport2, self.protImport2._possibleOutputs.outputMovies.name, None)
+        prot.inputMovies.set(inputMovies)
+        self.launchProtocol(prot)
+
+        self._checkOutput(prot)
+        mics = getattr(prot, prot._possibleOutputs.micrographsDW.name)
+        ctfs = getattr(prot, prot._possibleOutputs.ctfs.name, None)
+        self.assertIsNotNone(ctfs, "Output SetOfCTF was not created.")
+        self.assertEqual(ctfs.getSize(), mics.getSize(),
+                         "Every micrograph must have its CTF.")
+        for ctf in ctfs:
+            self.assertGreater(ctf.getDefocusU(), 0)
+            self.assertGreater(ctf.getDefocusV(), 0)
+            self.assertEqual(ctf.getMicrograph().getObjId(), ctf.getObjId())
+            self.assertTrue(os.path.exists(ctf.getMicrograph().getFileName()))
+        self.assertEqual(ctfs.getMicrographs().getSize(), mics.getSize())
+
     def test_eer(self):
         print(magentaStr("\n==> Testing motioncor - eer movies:"))
         protImport = self.runImportMovies(
@@ -185,63 +207,32 @@ class TestMotioncorNSAlignMovies(BaseTest):
         self._checkOutput(prot)
         self._checkGainFile(prot)
 
+class TestMotioncorrNSStreamingConfiguration(BaseTest):
+    # Regression tests for the New Streaming execution configuration.
 
-class TestMotioncorNSReadCtfModel(BaseTest):
     @classmethod
     def setUpClass(cls):
         setupTestProject(cls)
 
-    def _assertStandardizedAngle(self, ctfAngle, rawAngle, places=2):
-        """setStandardDefocus normalizes astigmatism angle to [0, 180)."""
-        expected = rawAngle % 180.0
-        self.assertAlmostEqual(ctfAngle, expected, places=places)
-
-    def test_readCtfModel_motioncor_txt(self):
+    def testNewStreamingUsesAtLeastTwoThreadsByDefault(self):
         prot = self.newProtocol(ProtMotionCorrNewStreaming)
 
-        ctf_content = (
-            "# Columns: #1 micrograph number; #2 - defocus 1 [A]; #3 - defocus 2; #4 - azimuth\n"
-            "# of astigmatism; #5 - additional phase shift [radian]; #6 - cross correlation;\n"
-            "#7 - spacing (in Angstroms) up to which CTF rings were fit successfully\n"
-            "  11744.11   11479.96   -50.57     0.10    0.06715   17.2973\n"
+        self.assertGreaterEqual(
+            prot.numberOfThreads.get(),
+            2,
+            "ProtStreamingBase needs one thread for the generator and "
+            "at least one more for processing steps.",
         )
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ctf_fn = os.path.join(tmpdir, "movie_aligned_mic_Ctf.txt")
-            psd_fn = os.path.join(tmpdir, "movie_aligned_mic_Ctf.mrc")
-
-            with open(ctf_fn, "w") as fh:
-                fh.write(ctf_content)
-
-            with open(psd_fn, "wb") as fh:
-                fh.write(b"\0")
-
-            ctf = prot._readCtfModel(CTFModel(), ctf_fn, psd_fn)
-
-            self.assertAlmostEqual(ctf.getDefocusU(), 11744.11, places=2)
-            self.assertAlmostEqual(ctf.getDefocusV(), 11479.96, places=2)
-            self._assertStandardizedAngle(ctf.getDefocusAngle(), -50.57)
-            self.assertAlmostEqual(ctf.getFitQuality(), 0.06715, places=5)
-            self.assertAlmostEqual(ctf.getResolution(), 17.2973, places=4)
-            self.assertAlmostEqual(ctf.getPhaseShift(), 5.72957795, places=5)
-            self.assertEqual(ctf.getPsdFile(), psd_fn)
-
-    def test_readCtfModel_with_leading_index(self):
+    def testNewStreamingRejectsSingleThread(self):
         prot = self.newProtocol(ProtMotionCorrNewStreaming)
+        prot.numberOfThreads.set(1)
 
-        # Variant with leading micrograph index:
-        # [idx, defocusU, defocusV, defocusAngle, phaseShiftRad, fit, resolution]
-        ctf_content = "1 12153.57 11175.66 -52.43 0.00 0.09779 13.0612\n"
+        with patch.object(ProtMotionCorrBase, '_validate', return_value=[]):
+            errors = prot._validate()
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ctf_fn = os.path.join(tmpdir, "movie_aligned_mic_Ctf.txt")
-            with open(ctf_fn, "w") as fh:
-                fh.write(ctf_content)
-
-            ctf = prot._readCtfModel(CTFModel(), ctf_fn)
-
-            self.assertAlmostEqual(ctf.getDefocusU(), 12153.57, places=2)
-            self.assertAlmostEqual(ctf.getDefocusV(), 11175.66, places=2)
-            self._assertStandardizedAngle(ctf.getDefocusAngle(), -52.43)
-            self.assertAlmostEqual(ctf.getFitQuality(), 0.09779, places=5)
-            self.assertAlmostEqual(ctf.getResolution(), 13.0612, places=4)
+        self.assertTrue(
+            any('At least 2 threads' in error for error in errors),
+            "ProtMotionCorrNewStreaming must preserve ProtStreamingBase "
+            "thread validation.",
+        )

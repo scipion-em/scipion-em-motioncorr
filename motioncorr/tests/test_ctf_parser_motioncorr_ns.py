@@ -68,24 +68,85 @@ class TestMotionCorrNsCtfParser(unittest.TestCase):
             self.assertIsNone(ctf.getPhaseShift())
 
     def test_read_ctf_model_invalid_values(self):
+        # A negative defocus, too few values or an empty file are no CTF: the
+        # movie is left out instead of being published with made-up values
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            ctf_txt = tmp / 'movie_aligned_mic_Ctf.txt'
-
-            self._write_file(
-                ctf_txt,
-                "# header\n"
-                "-1 11175.66 -52.43 0.00 0.09779 13.0612\n",
-            )
-
             prot = self._new_protocol()
-            ctf = prot._readCtfModel(CTFModel(), str(ctf_txt), None)
+            for content in ("# header\n-1 11175.66 -52.43 0.00 0.09779 13.0612\n",
+                            "1 12153.57 11175.66\n",
+                            "# only a header\n"):
+                ctf_txt = tmp / 'movie_aligned_mic_Ctf.txt'
+                self._write_file(ctf_txt, content)
+                with self.assertRaises(Exception):
+                    prot._readCtfModel(CTFModel(), str(ctf_txt), None)
 
-            self.assertEqual(ctf.getDefocusU(), -999)
-            self.assertEqual(ctf.getDefocusV(), -1)
-            self.assertEqual(ctf.getDefocusAngle(), -999)
-            self.assertEqual(ctf.getFitQuality(), -999)
-            self.assertEqual(ctf.getResolution(), -999)
+            with self.assertRaises(Exception):
+                prot._readCtfModel(CTFModel(), str(tmp / 'missing_Ctf.txt'), None)
+
+    def test_ctf_file_names_follow_the_micrograph(self):
+        prot = self._new_protocol()
+        prot._getExtraPath = lambda name: '/run/extra/' + name
+        self.assertEqual(prot._getResultCtfFn('/data/movie_01.mrc.eer'),
+                         '/run/extra/movie_01_aligned_mic_Ctf.txt')
+        self.assertEqual(prot._getResultPsdFn('/data/movie_01.tif'),
+                         '/run/extra/movie_01_aligned_mic_Ctf.mrc')
+
+
+class _Flag:
+    """A boolean form parameter."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def get(self):
+        return self.value
+
+
+class TestMotionCorrNsCtfPublication(unittest.TestCase):
+    """A movie whose CTF cannot be read reaches no output."""
+
+    def test_unreadable_ctf_leaves_the_movie_out_of_every_output(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ctf_txt = Path(tmpdir) / 'movie_aligned_mic_Ctf.txt'
+            ctf_txt.write_text("# MotionCor3 gave up\n", encoding='utf-8')
+
+            prot = ProtMotionCorrNewStreaming.__new__(ProtMotionCorrNewStreaming)
+            prot.failedMovies = []
+            prot._missingResultFiles = lambda movieFName: []
+            prot.estimateCtf = _Flag(True)
+            prot._getResultCtfFn = lambda movieFName: str(ctf_txt)
+            prot._getResultPsdFn = lambda movieFName: None
+
+            def published(*args, **kwargs):
+                raise AssertionError("nothing may be published")
+
+            prot._getOutputMovies = published
+            prot._registerMics = published
+            prot._registerCtf = published
+
+            prot.createOutputStep('/data/movie.tif', object())
+
+            self.assertEqual(prot.failedMovies, ['/data/movie.tif'])
+
+
+class TestMotionCorrCtfArguments(unittest.TestCase):
+    """The CTF is estimated only when the protocol offers it and it is chosen."""
+
+    def test_estimate_ctf_switch(self):
+        from ..protocols.protocol_base import ProtMotionCorrBase
+
+        prot = ProtMotionCorrNewStreaming.__new__(ProtMotionCorrNewStreaming)
+        prot._cachedCtfAcquisitionValues = (2.7, 0.1)
+
+        prot._estimatesCtf = lambda: False
+        self.assertFalse(ProtMotionCorrBase._estimatesCtf(prot))
+        self.assertEqual(prot._getCtfAcquisitionValues(), (2.7, 0.1))
+
+        prot.estimateCtf = _Flag(True)
+        self.assertTrue(ProtMotionCorrNewStreaming._estimatesCtf(prot))
+        prot.estimateCtf = _Flag(False)
+        self.assertFalse(ProtMotionCorrNewStreaming._estimatesCtf(prot))
 
 
 if __name__ == '__main__':
