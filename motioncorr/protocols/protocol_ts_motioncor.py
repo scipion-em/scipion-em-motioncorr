@@ -205,8 +205,13 @@ class ProtTsMotionCorr(ProtMotionCorrBase):
         missing = self._getMissingTiltImages(tsId, tsM)
         if missing:
             # A tilt-series without one of its tilt images is not published: it goes to the failed set
-            logger.error(redStr(f'tsId = {tsId}: the tilt images {missing} could not be aligned. '
-                                f'The tilt-series is sent to the set of failed tilt-series movies.'))
+            tiltImages = list(tsM.iterItems(orderBy=TiltImage.TILT_ANGLE_FIELD))
+            failed = ', '.join(f'{tiltImages[counter - 1].getTiltAngle():g} deg '
+                               f'({basename(tiltImages[counter - 1].getFileName())})' for counter in missing)
+            logger.info(redStr(f'===> tsId = {tsId}: DISCARDED. MotionCor3 could not align the tilt image(s) at '
+                               f'{failed} (see the error above for each one). The tilt-series is not published with '
+                               f'{len(missing)} image(s) less: it goes, with all its tilt-image movies, to the '
+                               f'output {OUTPUT_TSM_FAILED_NAME}.'))
             self.createOutputFailedSet(tsM)
             return
         logger.info(cyanStr(f'===> tsId = {tsId}: Creating the resulting tilt-series...'))
@@ -227,6 +232,10 @@ class ProtTsMotionCorr(ProtMotionCorrBase):
         else:
             summary.append('Output is not ready')
 
+        failed = getattr(self, OUTPUT_TSM_FAILED_NAME, None)
+        if failed is not None and failed.getSize():
+            summary.append('%d tilt series discarded: a tilt image of each could not be aligned (they are in %s).'
+                           % (failed.getSize(), OUTPUT_TSM_FAILED_NAME))
         return summary
 
     def _validate(self):
@@ -367,7 +376,8 @@ class ProtTsMotionCorr(ProtMotionCorrBase):
             newItem.copyInfo(item)
             output.append(newItem)
 
-            if isinstance(item, TiltSeries):
+            # The tilt-series movies with their tilt-image movies, as they came in
+            if isinstance(item, (TiltSeries, TiltSeriesM)):
                 newItem.copyItems(item)
                 newItem.write(properties=False)
 

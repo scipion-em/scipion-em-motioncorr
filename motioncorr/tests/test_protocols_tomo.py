@@ -160,3 +160,7 @@ class TestMotioncorTiltSeriesM(TestBaseCentralizedLayer):
         failedSet = getattr(protMc, OUTPUT_TSM_FAILED_NAME, None)
         self.assertIsNotNone(failedSet)
         self.assertEqual(['TS_02'], [tsM.getTsId() for tsM in failedSet.iterItems()])
+        # With all its tilt-image movies, the one that failed too
+        for tsM in failedSet.iterItems():
+            self.assertEqual(3, tsM.getSize())
+            self.assertEqual(3, len(list(tsM.iterItems())))
