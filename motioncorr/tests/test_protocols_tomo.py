@@ -24,6 +24,9 @@
 # *  e-mail address 'scipion@cnb.csic.es'
 # *
 # **************************************************************************
+import os
+from glob import glob
+
 from pyworkflow.tests import setupTestProject
 from pyworkflow.utils import magentaStr, cyanStr
 from tomo.objects import SetOfTiltSeries, TomoAcquisition
@@ -31,6 +34,7 @@ from tomo.tests import DataSet
 from tomo.protocols import ProtImportTsMovies
 from tomo.tests.test_base_centralized_layer import TestBaseCentralizedLayer
 from ..protocols import ProtTsMotionCorr
+from ..protocols.protocol_ts_motioncor import OUTPUT_TSM_FAILED_NAME
 
 
 class TestMotioncorTiltSeriesM(TestBaseCentralizedLayer):
@@ -83,6 +87,32 @@ class TestMotioncorTiltSeriesM(TestBaseCentralizedLayer):
         cls.launchProtocol(protImport)
         return getattr(protImport, protImport.OUTPUT_NAME, None)
 
+    def _importWithABrokenTiltImage(self, brokenMovie: str):
+        """ The same movies, but one of them left empty, as a download that did not finish. MotionCor3
+        fails on it (a movie only cut short is read without complaint). """
+        moviesDir = os.path.join(self.proj.getPath(), 'moviesWithABrokenOne')
+        os.makedirs(moviesDir, exist_ok=True)
+        for movie in glob(os.path.join(self.getFileM, '*.mrc')):
+            target = os.path.join(moviesDir, os.path.basename(movie))
+            if os.path.basename(movie) == brokenMovie:
+                open(target, 'wb').close()
+            elif not os.path.exists(target):
+                os.symlink(movie, target)
+        protImport = self.newProtocol(ProtImportTsMovies,
+                                      filesPath=moviesDir,
+                                      filesPattern='{TS}_{TO}_{TA}.mrc',
+                                      voltage=self.testAcq.getVoltage(),
+                                      magnification=self.testAcq.getMagnification(),
+                                      sphericalAberration=self.testAcq.getSphericalAberration(),
+                                      amplitudeContrast=self.testAcq.getAmplitudeContrast(),
+                                      samplingRate=self.samplingRate,
+                                      doseInitial=self.testAcq.getDoseInitial(),
+                                      dosePerFrame=self.testAcq.getDosePerFrame(),
+                                      tiltAxisAngle=self.testAcq.getTiltAxisAngle())
+        protImport.setObjLabel('Import with a broken movie')
+        self.launchProtocol(protImport)
+        return getattr(protImport, protImport.OUTPUT_NAME, None)
+
     def _runTiltSeriesMotionCorr(self, splitEvenOdd: bool = False):
         print(magentaStr("\n==> Running the tilt-series motion correction:"
                          f"\n\t- Split odd/even = {splitEvenOdd}"))
@@ -114,3 +144,19 @@ class TestMotioncorTiltSeriesM(TestBaseCentralizedLayer):
 
     def testTsMotionCorr_02(self):
         self._runTiltSeriesMotionCorr(splitEvenOdd=True)
+
+    def testTsMotionCorr_03_brokenTiltImage(self):
+        """ A tilt-series with a tilt image that cannot be aligned is not published with one image less:
+        it goes to the set of failed tilt-series movies, and the others go on. """
+        importedTsM = self._importWithABrokenTiltImage('TS_02_040_60.0.mrc')
+        protMc = self.newProtocol(ProtTsMotionCorr, inputTiltSeriesM=importedTsM)
+        protMc.setObjLabel('Motion Correction broken tilt image')
+        self.launchProtocol(protMc)
+
+        outTsSet = getattr(protMc, protMc._possibleOutputs.tiltSeries.name, None)
+        self.assertEqual(['TS_01'], [ts.getTsId() for ts in outTsSet.iterItems()])
+        for ts in outTsSet.iterItems():
+            self.assertEqual(3, ts.getSize())
+        failedSet = getattr(protMc, OUTPUT_TSM_FAILED_NAME, None)
+        self.assertIsNotNone(failedSet)
+        self.assertEqual(['TS_02'], [tsM.getTsId() for tsM in failedSet.iterItems()])

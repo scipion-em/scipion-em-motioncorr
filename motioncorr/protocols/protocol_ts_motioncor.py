@@ -27,7 +27,7 @@
 import logging
 import traceback
 from enum import Enum
-from os.path import basename, join, abspath
+from os.path import basename, join, abspath, exists
 from pathlib import Path
 from typing import List
 import mrcfile
@@ -73,7 +73,6 @@ class ProtTsMotionCorr(ProtMotionCorrBase):
         self.tsDict = None
         self.patchStr = None
         self.sRate = -1
-        self.failedItems = []
 
     # -------------------------- DEFINE param functions -----------------------
     def _defineParams(self, form):
@@ -154,22 +153,24 @@ class ProtTsMotionCorr(ProtMotionCorrBase):
                                           needsGPU=False)
         for tsId, tsM in self.tsMDict.items():
             makePath(self._getTsResultsPath(tsId))
-            pasPId = None
+            pasPIds = []
             for counter, tiM in enumerate(tsM.iterItems(orderBy=TiltImage.TILT_ANGLE_FIELD)):
                 tiM = tiM.clone()
-                pasPId = self._insertFunctionStep(self.processAngularStackStep,
-                                         tsId,
-                                         tiM,
-                                         counter + 1,
-                                         prerequisites=cInPId,
-                                         needsGPU=True)
-            if not pasPId:
+                pasPIds.append(self._insertFunctionStep(self.processAngularStackStep,
+                                                        tsId,
+                                                        tiM,
+                                                        counter + 1,
+                                                        prerequisites=cInPId,
+                                                        needsGPU=True))
+            if not pasPIds:
                 logger.error(redStr(f'tsId = {tsId}: no tilt-image movies were found.'))
                 continue
+            # The stack is mounted once every tilt image is done, not just the last one inserted: the
+            # angular stacks run in parallel and may finish in any order
             cOutPId = self._insertFunctionStep(self.createOutputStep,
                                                tsId,
                                                tsM,
-                                               prerequisites=pasPId,
+                                               prerequisites=pasPIds,
                                                needsGPU=False)
             closeSetStepDeps.append(cOutPId)
         self._insertFunctionStep(self._closeOutputSet,
@@ -197,9 +198,15 @@ class ProtTsMotionCorr(ProtMotionCorrBase):
         except Exception as e:
             self.error(f"ERROR: Motioncor has failed for {tiMFileName} --> {str(e)}\n")
             traceback.print_exc()
+            # Whatever was half written must not pass for an aligned tilt image
+            cleanPath(*self._getTiResultImgs(tsId, counter))
 
     def createOutputStep(self, tsId: str, tsM: TiltSeriesM):
-        if tsId in self.failedItems:
+        missing = self._getMissingTiltImages(tsId, tsM)
+        if missing:
+            # A tilt-series without one of its tilt images is not published: it goes to the failed set
+            logger.error(redStr(f'tsId = {tsId}: the tilt images {missing} could not be aligned. '
+                                f'The tilt-series is sent to the set of failed tilt-series movies.'))
             self.createOutputFailedSet(tsM)
             return
         logger.info(cyanStr(f'===> tsId = {tsId}: Creating the resulting tilt-series...'))
@@ -236,6 +243,22 @@ class ProtTsMotionCorr(ProtMotionCorrBase):
 
     def _getOutTsFName(self, tsId: str, counter: int) -> str:
         return join(self._getTsResultsPath(tsId), f'{tsId}_{counter:03d}.mrc')
+
+    def _getTiResultImgs(self, tsId: str, counter: int) -> List[str]:
+        """ The images the alignment of one tilt image must leave: the sum and, if asked, its even and odd
+        halves. """
+        outFn = self._getOutTsFName(tsId, counter)
+        resultImgs = [outFn]
+        if self.splitEvenOdd.get():
+            base = outFn[:-len(MRC_EXT)]
+            resultImgs += [f'{base}{EVEN_SUFFIX}{MRC_EXT}', f'{base}{ODD_SUFFIX}{MRC_EXT}']
+        return resultImgs
+
+    def _getMissingTiltImages(self, tsId: str, tsM: TiltSeriesM) -> List[int]:
+        """ The positions (1 = lowest tilt angle) of the tilt images whose alignment left no result. """
+        nTiltImages = sum(1 for _ in tsM.iterItems())
+        return [counter for counter in range(1, nTiltImages + 1)
+                if not all(exists(fn) for fn in self._getTiResultImgs(tsId, counter))]
 
     def _getOutStackFName(self, tsId: str,  suffix: str = ''):
         return join(self._getTsResultsPath(tsId), f'{tsId}{suffix}{MRCS_EXT}')
