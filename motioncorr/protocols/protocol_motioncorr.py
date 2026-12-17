@@ -36,6 +36,7 @@ from math import ceil, sqrt
 from os.path import exists
 from threading import Thread
 
+import pyworkflow
 import pyworkflow.protocol.constants as cons
 import pyworkflow.protocol.params as params
 import pyworkflow.object as pwobj
@@ -67,6 +68,8 @@ class ProtMotionCorr(ProtMotionCorrBase, ProtAlignMovies):
     """
 
     _label = 'movie alignment'
+    # Replaced by the New Streaming one; older Scipion versions have no such status
+    _devStatus = getattr(pyworkflow, 'DEPRECATED', pyworkflow.PROD)
     evenOddCapable = True
 
     def __init__(self, **kwargs):

@@ -38,6 +38,7 @@ from math import ceil, sqrt
 from os.path import exists, abspath, basename
 from typing import Tuple, List, Union, Optional, Any
 import numpy as np
+import pyworkflow
 import pyworkflow.protocol.constants as cons
 import pyworkflow.protocol.params as params
 from pwem.convert.headers import setMRCSamplingRate
@@ -82,6 +83,7 @@ class ProtMotionCorrNewStreaming(ProtMotionCorrBase, ProtStreamingBase):
     """
 
     _label = 'movie alignment New Streaming'
+    _devStatus = pyworkflow.NEW
     _possibleOutputs = MotionCorrOutputs
     stepsExecutionMode = cons.STEPS_PARALLEL
 
